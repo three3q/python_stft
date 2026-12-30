@@ -7,7 +7,7 @@ if __name__ == "__main__":
         name='stft',
 
         # Version
-        version='0.4.7',
+        version='0.5.2',
 
         # Description
         description='Short Time Fourier transform for NumPy.',
@@ -26,7 +26,7 @@ if __name__ == "__main__":
         # Dependencies, this installs the entire Python scientific
         # computations stack
         install_requires=[
-            'numpy>=1.6',
+            'numpy>=1.7',
             'scipy>=0.9',
         ],
 
@@ -40,14 +40,15 @@ if __name__ == "__main__":
             'tests': [
                 'pytest',
                 'pytest-cov',
-                'pytest-pep8',
+                'pytest-pycodestyle',
+                'tox',
             ],
         },
 
         tests_require=[
             'pytest',
             'pytest-cov',
-            'pytest-pep8',
+            'pytest-pycodestyle',
         ],
 
         classifiers=[

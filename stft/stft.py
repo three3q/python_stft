@@ -2,12 +2,15 @@
 Module to transform signals
 
 """
-from __future__ import division
+from __future__ import division, absolute_import
 import scipy
 import numpy
 import math
+import itertools
 import scipy.interpolate
-import scipy.fftpack
+import scipy.fft
+from .types import SpectrogramArray
+from . import utils
 
 
 def process(
@@ -16,7 +19,6 @@ def process(
     halved,
     transform,
     padding,
-    **kwargs
 ):
     """Calculate a windowed transform of a signal
 
@@ -40,16 +42,12 @@ def process(
     data : array_like
         The spectrum
 
-    Notes
-    -----
-    Additional keyword arguments will be passed on to :code:`transform`.
-
     """
 
     data = data * window
 
     if padding > 0:
-        data = numpy.lib.pad(
+        data = numpy.pad(
             data,
             pad_width=(
                 0,
@@ -61,7 +59,7 @@ def process(
 
     result = transform(data)
 
-    if(halved):
+    if halved:
         result = result[0:result.size // 2 + 1]
 
     return result
@@ -73,7 +71,6 @@ def iprocess(
     halved,
     transform,
     padding,
-    **kwargs
 ):
     """Calculate the inverse short time fourier transform of a spectrum
 
@@ -99,22 +96,18 @@ def iprocess(
     data : array_like
         The signal
 
-    Notes
-    -----
-    Additional keyword arguments will be passed on to :code:`transform`.
-
     """
     if halved:
-        data = numpy.lib.pad(data, (0, data.shape[0] - 2), 'reflect')
+        data = numpy.pad(data, (0, data.shape[0] - 2), 'reflect')
         start = data.shape[0] // 2 + 1
         data[start:] = data[start:].conjugate()
 
-    output = transform(data, **kwargs)
+    output = transform(data)
 
     if padding > 0:
-        output = output[0:-(len(data) * padding / (padding + 1))]
+        output = output[0:-(len(data) * padding // (padding + 1))]
 
-    return scipy.real(output * window)
+    return numpy.real(output * window)
 
 
 def spectrogram(
@@ -127,7 +120,7 @@ def spectrogram(
     halved=True,
     transform=None,
     padding=0,
-    **kwargs
+    save_settings=True,
 ):
     """Calculate the spectrogram of a signal
 
@@ -159,9 +152,13 @@ def spectrogram(
         This additional data is not needed and can be removed. Defaults to
         :code:`True`.
     transform : callable
-        The transform to be used. Defaults to :code:`scipy.fftpack.fft`.
+        The transform to be used. Defaults to :code:`scipy.fft.fft`.
     padding : int
         Zero-pad signal with x times the number of samples.
+    save_settings : boolean
+        Save settings used here in attribute :code:`out.stft_settings` so that
+        :func:`ispectrogram` can infer these settings without the developer
+        having to pass them again.
 
     Returns
     -------
@@ -173,8 +170,6 @@ def spectrogram(
 
     Notes
     -----
-    Additional keyword arguments will be passed on to :code:`process`.
-
     The data will be padded to be a multiple of the desired FFT length.
 
     See Also
@@ -182,6 +177,8 @@ def spectrogram(
     stft.stft.process : The function used to transform the data
 
     """
+    outlength = len(data)
+
     if overlap is None:
         overlap = 2
 
@@ -195,39 +192,27 @@ def spectrogram(
     data = numpy.squeeze(data)
 
     if transform is None:
-        transform = scipy.fftpack.fft
+        transform = scipy.fft.fft
+
+    if not isinstance(transform, (list, tuple)):
+        transform = [transform]
+
+    transforms = itertools.cycle(transform)
 
     if centered:
-        padtuple = [(0, 0)] * data.ndim
-        padtuple[0] = (framelength // 2, framelength // 2)
-        data = numpy.lib.pad(
-            data,
-            pad_width=padtuple,
-            mode='constant',
-            constant_values=0
-        )
+        data = utils.center_pad(data, framelength)
 
     if window is None:
         window = cosine
 
     if callable(window):
-        window = window(framelength)
+        window_array = window(framelength)
+    else:
+        window_array = window
 
     def traf(data):
         # Pad input signal so it fits into framelength spec
-        data = numpy.lib.pad(
-            data,
-            pad_width=(
-                0,
-                int(
-                    math.ceil(
-                        len(data) / framelength
-                    ) * framelength - len(data)
-                )
-            ),
-            mode='constant',
-            constant_values=0
-        )
+        data = utils.pad(data, framelength)
 
         values = list(enumerate(
             range(0, len(data) - framelength + hopsize, hopsize)
@@ -236,14 +221,13 @@ def spectrogram(
         for j, i in values:
             sig = process(
                 data[i:i + framelength],
-                window=window,
+                window=window_array,
                 halved=halved,
-                transform=transform,
+                transform=next(transforms),
                 padding=padding,
-                **kwargs
             ) / (framelength // hopsize // 2)
 
-            if(i == 0):
+            if i == 0:
                 output = numpy.zeros(
                     (sig.shape[0], len(values)), dtype=sig.dtype
                 )
@@ -252,8 +236,10 @@ def spectrogram(
 
         return output
 
+    if data.ndim > 2:
+        raise ValueError("spectrogram: Only 1D or 2D input data allowed")
     if data.ndim == 1:
-        return traf(data)
+        out = traf(data)
     elif data.ndim == 2:
         for i in range(data.shape[1]):
             tmp = traf(data[:, i])
@@ -263,22 +249,37 @@ def spectrogram(
                     (tmp.shape + (data.shape[1],)), dtype=tmp.dtype
                 )
             out[:, :, i] = tmp
-        return out
-    else:
-        raise ValueError("spectrogram: Only 1D or 2D input data allowed")
+
+    if save_settings:
+        out = SpectrogramArray(
+            out,
+            stft_settings={
+                'framelength': framelength,
+                'hopsize': hopsize,
+                'overlap': overlap,
+                'centered': centered,
+                'window': window,
+                'halved': halved,
+                'transform': transform,
+                'padding': padding,
+                'outlength': outlength,
+            }
+        )
+
+    return out
 
 
 def ispectrogram(
     data,
-    framelength=1024,
+    framelength=None,
     hopsize=None,
     overlap=None,
-    centered=True,
+    centered=None,
     window=None,
-    halved=True,
+    halved=None,
     transform=None,
-    padding=0,
-    **kwargs
+    padding=None,
+    outlength=None,
 ):
     """Calculate the inverse spectrogram of a signal
 
@@ -291,27 +292,32 @@ def ispectrogram(
         channel signal, the data must be in the shape of :code:`bins x frames x
         channels`.
     framelength : int
-        The signal frame length. Defaults to :code:`1024`.
+        The signal frame length. Defaults to infer from data.
     hopsize : int
-        The signal frame hopsize. Defaults to :code:`None`. Setting this
+        The signal frame hopsize. Defaults to infer from data. Setting this
         value will override :code:`overlap`.
     overlap : int
         The signal frame overlap coefficient. Value :code:`x` means
-        :code:`1/x` overlap. Defaults to :code:`2`.
+        :code:`1/x` overlap. Defaults to infer from data.
     centered : boolean
         Pad input signal so that the first and last window are centered around
-        the beginning of the signal. Defaults to :code:`True`.
+        the beginning of the signal. Defaults to to infer from data.
     window : callable, array_like
         Window to be used for deringing. Can be :code:`False` to disable
-        windowing. Defaults to :code:`scipy.signal.cosine`.
+        windowing. Defaults to to infer from data.
     halved : boolean
         Switch to reconstruct the other halve of the spectrum if the forward
-        transform has been truncated. Defaults to :code:`True` so that it
-        matches the default transforms.
+        transform has been truncated. Defaults to to infer from data.
     transform : callable
-        The transform to be used. Defaults to :code:`scipy.fftpack.ifft`.
+        The transform to be used. Defaults to infer from data.
     padding : int
-        Zero-pad signal with x times the number of samples.
+        Zero-pad signal with x times the number of samples. Defaults to infer
+        from data.
+    outlength : int
+        Crop output signal to length. Useful when input length of spectrogram
+        did not fit into framelength and input data had to be padded. Not
+        setting this value will disable cropping, the output data may be
+        longer than expected.
 
     Returns
     -------
@@ -323,7 +329,10 @@ def ispectrogram(
 
     Notes
     -----
-    Additional keyword arguments will be passed on to :code:`iprocess`.
+    By default :func:`spectrogram` saves its transformation parameters in
+    the output array. This data is used to infer the transform parameters
+    here. Any aspect of the settings can be overridden by passing the according
+    parameter to this function.
 
     During transform the data will be padded to be a multiple of the desired
     FFT length. Hence, the result of the inverse transform might be longer
@@ -342,6 +351,38 @@ def ispectrogram(
     stft.stft.iprocess : The function used to transform the data
 
     """
+    try:
+        if framelength is None:
+            framelength = data.stft_settings['framelength']
+        if hopsize is None:
+            hopsize = data.stft_settings['hopsize']
+        if overlap is None:
+            overlap = data.stft_settings['overlap']
+        if centered is None:
+            centered = data.stft_settings['centered']
+        if window is None:
+            window = data.stft_settings['window']
+        if halved is None:
+            halved = data.stft_settings['halved']
+        if padding is None:
+            padding = data.stft_settings['padding']
+        if outlength is None:
+            outlength = data.stft_settings['outlength']
+    except AttributeError:
+        if framelength is None:
+            framelength = 1024
+        if centered is None:
+            centered = True
+        if halved is None:
+            halved = True
+        if padding is None:
+            padding = 0
+    except KeyError:
+        raise ValueError(
+            "stft_settings dict was incomplete, could not"
+            "infer data from array"
+        )
+
     if overlap is None:
         overlap = 2
 
@@ -352,10 +393,17 @@ def ispectrogram(
         window = cosine
 
     if callable(window):
-        window = window(framelength)
+        window_array = window(framelength)
+    else:
+        window_array = window
 
     if transform is None:
-        transform = scipy.fftpack.ifft
+        transform = scipy.fft.ifft
+
+    if not isinstance(transform, (list, tuple)):
+        transform = [transform]
+
+    transforms = itertools.cycle(transform)
 
     def traf(data):
         i = 0
@@ -363,14 +411,13 @@ def ispectrogram(
         for j in values:
             sig = iprocess(
                 data[:, j],
-                window=window,
+                window=window_array,
                 halved=halved,
-                transform=transform,
+                transform=next(transforms),
                 padding=padding,
-                **kwargs
             )
 
-            if(i == 0):
+            if i == 0:
                 output = numpy.zeros(
                     framelength + (len(values) - 1) * hopsize,
                     dtype=sig.dtype
@@ -397,11 +444,9 @@ def ispectrogram(
         raise ValueError("ispectrogram: Only 2D or 3D input data allowed")
 
     if centered:
-        slicetuple = [slice(None)] * out.ndim
-        slicetuple[0] = slice(framelength // 2, -framelength // 2)
-        return out[slicetuple]
-    else:
-        return out
+        out = utils.center_unpad(out, framelength)
+
+    return utils.unpad(out, outlength)
 
 
 def cosine(M):
